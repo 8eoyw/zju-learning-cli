@@ -344,5 +344,41 @@ class Offline(unittest.TestCase):
         self.assertEqual(c["categories"], [{"dl": "xk_1", "lx": "bl", "name": "本类(专业)"}])
         self.assertEqual(zju.xk_credit({"kcxx": "1~4.0~3.5-1.0"}), "4.0")
 
+    def test_zdbk_exchange_parse_and_cli(self):
+        import argparse, io
+        from contextlib import redirect_stdout
+        from unittest import mock
+
+        detail_html = (
+            '<input type="text" name="jllbdm" value="20251278"/>'
+            '<input type="text" name="jllbmc" value="2026-2027学年秋冬学期多伦多大学交换生项目"/>'
+            '<input type="text" name="jlstj" value=",2025级,2024级,2023级,"/>'
+            '<label class="form-control label-control-jlxxxx">'
+            '<a href="https://ugrs.zju.edu.cn/dwjlfwpt/2026/0123/c42921a3131212/page.htm">link</a></label>'
+        )
+        d = zju.parse_exchange_detail(detail_html)
+        self.assertEqual(d["jllbdm"], "20251278")
+        self.assertEqual(d["jlstj"], "2025级,2024级,2023级")
+        self.assertTrue(d["jlxxxx"].endswith("c42921a3131212/page.htm"))
+
+        raw = {"jllbdm": "20251278", "jllbmc": "2026-2027学年秋冬学期多伦多大学交换生项目",
+               "xn": "2025-2026", "xq": "1", "xqmc": "秋冬", "pcsj": "2026-2027",
+               "jldqmc": "北美洲", "jlgjmc": "加拿大", "jlxx": "多伦多大学", "bmmc": "国际合作与交流处",
+               "jlfwmc": "校级", "xmlbmc": "交换生", "xmlxmc": "学术交流",
+               "jllbsqrs": "4", "jlsqrs": "4", "jlpcrs": "1", "sjbj": "-2",
+               "ksrq": "2026-02-09 14:17:28", "jzrq": "2026-03-16 00:00:00",
+               "jlstj": ",2025级,2024级,2023级,", "jlxxxx": "https://ugrs.zju.edu.cn/x"}
+        row = zju.exchange_row(raw)
+        self.assertEqual((row["applied"], row["dispatched"], row["open"]), (4, 1, False))
+        self.assertEqual(row["eligible"], "2025级,2024级,2023级")
+
+        zb = zju.Zdbk.__new__(zju.Zdbk)
+        zb.exchange_projects = lambda year="", term="", keyword="": [raw]
+        a = argparse.Namespace(action="list", arg=None, year="2025-2026", term="1", keyword=None,
+                               region=None, country="加拿大", kind="交换生", open=False, json=False)
+        with redirect_stdout(io.StringIO()) as out:
+            zju.zdbk_exchange(zb, a)
+        self.assertIn("20251278\t截止\t2025-2026-1\t北美洲/加拿大\t多伦多大学\t名額:4\t已申:4\t派出:1", out.getvalue())
+
 if __name__ == "__main__":
     unittest.main()

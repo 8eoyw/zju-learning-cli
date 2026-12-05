@@ -665,7 +665,7 @@ class Zju:
 ZDBK = "https://zdbk.zju.edu.cn/jwglxt"
 ZDBK_CAS = "https://zjuam.zju.edu.cn/cas/login?service=" + quote(f"{ZDBK}/xtgl/login_ssologin.html", safe="")
 ZDBK_JOURNAL = STATE_DIR / "zdbk_xk_journal.jsonl"  # 選退課寫入前後各記一筆，結果不明時拿來對帳
-GNMKDM = {"grades": "N5083", "major": "N908550", "plan": "N153020", "xk": "N253530"}  # URL 的功能模組碼
+GNMKDM = {"grades": "N5083", "major": "N908550", "plan": "N153020", "xk": "N253530", "exchange": "N10653005"}  # URL 的功能模組碼
 ZDBK_TERMS = {"1": "秋冬", "2": "春夏"}
 GRADE_PASS = re.compile(r"^(优秀?|良好?|中等?|及格|合格|[ABCDP])$")  # 五級制教務網常只寫一個字
 
@@ -753,13 +753,15 @@ class Zdbk:
         except ValueError:
             raise ZjuError(f"教務網沒有回 JSON：{path}\n{r.text[:200]}")
 
-    def grid(self, path: str, module: str, form: dict, sort: str = "") -> list[dict]:
+    def grid(self, path: str, module: str, form: dict, sort: str = "", order: str = "asc",
+             extra_params: dict | None = None) -> list[dict]:
         """jqGrid 列表：POST ?doType=query，分頁取完。"""
         out = []
+        params = {"doType": "query", **(extra_params or {})}
         for page in range(1, 51):
             j = self.post_json(path, module, {**form, "queryModel.showCount": "500", "queryModel.currentPage": str(page),
-                                              "queryModel.sortName": sort, "queryModel.sortOrder": "asc", "time": "1"},
-                               params={"doType": "query"})
+                                              "queryModel.sortName": sort, "queryModel.sortOrder": order, "time": "1"},
+                               params=params)
             items = j.get("items")
             if not isinstance(items, list):
                 raise ZjuError(f"教務網列表缺 items：{path}")
@@ -887,6 +889,26 @@ class Zdbk:
         msg = (resp or {}).get("msg", "") if isinstance(resp, dict) else ""
         journal("after", status=status, response=resp, error=err)
         return {"status": status, "message": msg, "error": err, "choices": after}
+
+    # ---- 對外交流（交流生項目查詢，唯讀） ----
+
+    def exchange_projects(self, year: str = "", term: str = "", keyword: str = "") -> list[dict]:
+        """交流項目列表（教務網會依登入學生的年級與院系自動篩選可看項目）。"""
+        return self.grid("jlsgl/xjlssq_cxJlssqIndex.html", GNMKDM["exchange"],
+                         {"xn": year, "xq": term, "jllbmc": keyword}, "jzrq", "desc", {"cxType": "jlxm"})
+
+    def exchange_detail(self, code: str) -> dict:
+        """單一交流項目詳情頁（jlswh_cxJlsxm.html）。"""
+        page = self.req("GET", "jlsgl/jlswh_cxJlsxm.html", GNMKDM["exchange"], params={"jllbdm": code}).text
+        d = parse_exchange_detail(page)
+        if not d.get("jllbdm") and not d.get("jllbmc"):
+            raise ZjuError(f"找不到交流項目 {code}")
+        return d
+
+    def exchange_mine(self, year: str = "", term: str = "", keyword: str = "") -> list[dict]:
+        """本人已提交的交流項目申請與審核狀態。"""
+        return self.grid("jlsgl/xjlssq_cxJlssqIndex.html", GNMKDM["exchange"],
+                         {"xn": year, "xq": term, "jllbmc": keyword}, "xn, xq, sqsj", "desc")
 
 
 def grade_row(r: dict) -> dict:
@@ -1751,7 +1773,7 @@ def term_name(year: str, term: str) -> str:
 
 def cmd_zdbk(a):
     zb = Zdbk()
-    {"grades": zdbk_grades, "plan": zdbk_plan, "xk": zdbk_xk}[a.zcmd](zb, a)
+    {"grades": zdbk_grades, "plan": zdbk_plan, "xk": zdbk_xk, "exchange": zdbk_exchange}[a.zcmd](zb, a)
 
 
 GPA_SCOPES = {"abroad": "出國（掛科後重修過的只算重修那次）", "domestic": "國內（浙大發本〔2022〕24號，重修每次都計入）"}
@@ -1972,6 +1994,125 @@ def xk_report(res: dict):
         print(f"  {res['error']}")
     if res["status"] != "saved":
         raise ZjuError(f"不要直接重送：先跑 zju zdbk xk selected 回查；紀錄在 {ZDBK_JOURNAL}")
+
+
+def parse_exchange_detail(page: str) -> dict:
+    """解析 jlswh_cxJlsxm.html 的唯讀表單欄位與交流詳細資訊連結。"""
+    clean = re.sub(r"<!--.*?-->", "", page, flags=re.S)
+    d = {}
+    for tag in re.findall(r"<input\b[^>]*>", clean, re.I):
+        a = {k.lower(): html.unescape(v) for k, _, v in re.findall(r'([\w-]+)\s*=\s*(["\'])(.*?)\2', tag, re.S)}
+        key = a.get("name") or a.get("id")
+        if key:
+            d[key] = zdbk_text(a.get("value", ""))
+    m = re.search(r'label-control-jlxxxx[^>]*>.*?<a\b[^>]*href=["\']([^"\']+)["\']', clean, re.I | re.S)
+    if m:
+        d["jlxxxx"] = html.unescape(m.group(1)).strip()
+    if "jlstj" in d:
+        d["jlstj"] = d["jlstj"].strip(",")
+    return d
+
+
+def exchange_row(r: dict) -> dict:
+    def as_int(v):
+        s = zdbk_text(v)
+        return int(s) if s.isdigit() else s
+    return {
+        "code": zdbk_text(r.get("jllbdm")),
+        "name": zdbk_text(r.get("jllbmc")),
+        "year": zdbk_text(r.get("xn")),
+        "term": zdbk_text(r.get("xq")),
+        "term_name": zdbk_text(r.get("xqmc")),
+        "departure": zdbk_text(r.get("pcsj")),
+        "region": zdbk_text(r.get("jldqmc")),
+        "country": zdbk_text(r.get("jlgjmc")),
+        "school": zdbk_text(r.get("jlxx")),
+        "dept": zdbk_text(r.get("bmmc")),
+        "level": zdbk_text(r.get("jlfwmc")),
+        "kind": zdbk_text(r.get("xmlbmc")),
+        "type": zdbk_text(r.get("xmlxmc")),
+        "quota": zdbk_text(r.get("jllbsqrs")),
+        "applied": as_int(r.get("jlsqrs")),
+        "dispatched": as_int(r.get("jlpcrs")),
+        "open": zdbk_text(r.get("sjbj")) == "1",
+        "apply_start": zdbk_text(r.get("ksrq")),
+        "apply_end": zdbk_text(r.get("jzrq")),
+        "college_review_end": zdbk_text(r.get("xyshjssj")),
+        "exchange_start": zdbk_text(r.get("jlksrq")),
+        "exchange_end": zdbk_text(r.get("jljzrq")),
+        "duration": zdbk_text(r.get("jlqx")),
+        "eligible": zdbk_text(r.get("jlstj")).strip(","),
+        "funding": zdbk_text(r.get("xxzzfsmc")),
+        "url": zdbk_text(r.get("jlxxxx")),
+    }
+
+
+EXCHANGE_DETAIL_FIELDS = (
+    ("jllbdm", "項目代碼"), ("jllbmc", "項目名稱"), ("xn", "申請學年"), ("xqmc", "申請學期"),
+    ("pcsj", "派出學年"), ("bmmc", "負責部門"), ("jlfw", "交流方式"), ("xmlb", "交流類別"),
+    ("xmlx", "交流類型"), ("jlxy", "協議情況"), ("jldq", "交流地區"), ("jlgjmc", "國家/地區"),
+    ("jlxx", "交流學校"), ("jllbsqrs", "交流名額"), ("jlstj", "適用對象"), ("jlqx", "交流期限"),
+    ("ksrq", "報名開始"), ("jzrq", "報名截止"), ("xyshjssj", "院系初審截止"),
+    ("xmksrq", "項目起始"), ("xmjzrq", "項目截止"), ("jlksrq", "交流起始"), ("jljzrq", "交流截止"),
+    ("xxzzfsmc", "學校資助"), ("sfgjhmc", "國際化學分"), ("sfdsktmc", "第四課堂"),
+    ("sfyxzcsq", "允許再次申請"), ("jlxxxx", "通知連結"),
+)
+
+
+def zdbk_exchange(zb: Zdbk, a):
+    act = a.action
+    if act == "list":
+        kw = a.keyword or a.arg or ""
+        rows = [exchange_row(r) for r in zb.exchange_projects(a.year or "", a.term or "", kw)]
+        if a.open:
+            rows = [r for r in rows if r["open"]]
+        if a.region:
+            rows = [r for r in rows if a.region in r["region"]]
+        if a.country:
+            rows = [r for r in rows if a.country in r["country"]]
+        if a.kind:
+            rows = [r for r in rows if a.kind in r["kind"] or a.kind in r["name"]]
+        if a.json:
+            print(json.dumps(rows, ensure_ascii=False, indent=1))
+            return
+        for r in rows:
+            state = "開放" if r["open"] else "截止"
+            place = "/".join(x for x in (r["region"], r["country"]) if x) or "-"
+            end = (r["apply_end"] or "-")[:10]
+            print(f"{r['code']}\t{state}\t{r['year']}-{r['term']}\t{place}\t{r['school'] or '-'}\t"
+                  f"名額:{r['quota'] or '-'}\t已申:{r['applied']}\t派出:{r['dispatched']}\t{end}\t{r['name']}")
+        if not rows:
+            log("沒有符合的交流項目")
+    elif act == "show":
+        if not a.arg:
+            raise ZjuError("用法：zju zdbk exchange show <項目代碼>")
+        d = zb.exchange_detail(a.arg)
+        hit = next((exchange_row(r) for r in zb.exchange_projects(keyword=a.arg)
+                    if zdbk_text(r.get("jllbdm")) == a.arg), None)
+        if hit:
+            d["jlsqrs"], d["jlpcrs"], d["sjbj"] = hit["applied"], hit["dispatched"], "1" if hit["open"] else "0"
+        if a.json:
+            print(json.dumps(d, ensure_ascii=False, indent=1))
+            return
+        for k, label in EXCHANGE_DETAIL_FIELDS:
+            if d.get(k):
+                print(f"{label}：{d[k]}")
+        if hit:
+            print(f"已申/派出：{hit['applied']} / {hit['dispatched']}（{'開放報名中' if hit['open'] else '已截止'}）")
+    elif act == "mine":
+        rows = zb.exchange_mine(a.year or "", a.term or "", a.keyword or a.arg or "")
+        if a.json:
+            print(json.dumps(rows, ensure_ascii=False, indent=1))
+            return
+        for r in rows:
+            steps = [f"{lbl}:{zdbk_text(r.get(k))}" for k, lbl in (
+                ("xysh", "院系教學"), ("xgsh", "思政"), ("xxsh", "單位初審"),
+                ("xxyj", "單位審核"), ("xsyj", "學生意見"), ("xxqr", "終審"), ("sfbjmc", "派出")
+            ) if zdbk_text(r.get(k))]
+            print(f"{zdbk_text(r.get('jllbdm'))}\t{zdbk_text(r.get('xn'))}-{zdbk_text(r.get('xq'))}\t"
+                  f"{zdbk_text(r.get('sqsj'))}\t{zdbk_text(r.get('jllbmc'))}\t{'｜'.join(steps) or '待審核'}")
+        if not rows:
+            log("沒有交流項目申請紀錄")
 
 
 def cmd_classroom(a):
@@ -2235,7 +2376,7 @@ def main():
     x.add_argument("--json", action="store_true")
     x.set_defaults(fn=cmd_rollcall)
 
-    x = sp.add_parser("zdbk", help="本科教學管理信息服務平台：grades / plan / xk")
+    x = sp.add_parser("zdbk", help="本科教學管理信息服務平台：grades / plan / xk / exchange")
     zp = x.add_subparsers(dest="zcmd", required=True)
     y = zp.add_parser("grades", help="全部成績、各學期與總 GPA、主修 GPA、已獲學分；出國／國內、五分／4.3 可切換")
     y.add_argument("--scope", choices=["abroad", "domestic"], default="abroad",
@@ -2260,6 +2401,17 @@ def main():
     y.add_argument("--teacher", help="sections 只列這位教師的班")
     y.add_argument("--gpa", action="store_true", help="selected 也查每門課各老師的查老師均績（每門課一次請求）")
     y.add_argument("--yes", action="store_true", help="select/drop/reorder 不再詢問直接送出")
+    y.add_argument("--json", action="store_true")
+    y = zp.add_parser("exchange", help="對外交流項目（唯讀）：list / show / mine")
+    y.add_argument("action", nargs="?", default="list", choices=["list", "show", "mine"])
+    y.add_argument("arg", nargs="?", help="list/mine：名稱或代碼關鍵字；show：交流項目代碼（jllbdm）")
+    y.add_argument("--year", help="申請學年，如 2025-2026、2026-2027（注意：是報名學年不是派出學年；預設全部）")
+    y.add_argument("--term", choices=["1", "2"], help="申請學期：1 秋冬、2 春夏")
+    y.add_argument("--keyword", help="項目名稱或代碼關鍵字")
+    y.add_argument("--region", help="按交流地區篩，如 亚洲 / 欧洲 / 北美洲 / 澳洲")
+    y.add_argument("--country", help="按國家或地區篩，如 日本 / 韩国 / 德国 / 中国香港")
+    y.add_argument("--kind", help="按交流類別篩，如 交换生 / 短期交流")
+    y.add_argument("--open", action="store_true", help="只列目前開放報名中（sjbj=1）")
     y.add_argument("--json", action="store_true")
     x.set_defaults(fn=cmd_zdbk)
 

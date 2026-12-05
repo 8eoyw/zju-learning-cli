@@ -34,6 +34,7 @@
 | `zju zdbk xk context\|selected\|credits` | 自主选课：选课学期与页签／已选志愿（已选上、待筛选、志愿顺序，附老师的查老师评分，`--gpa` 加查均绩）／选课学分 |
 | `zju zdbk xk search\|sections 关键字 [--field kcdm\|jsxm…] [--available] [--teacher 教师]` | 搜课／列教学班：时间、地点、考试时间、余量／容量、待定人数与「N 进 1」；每位老师附[查老师](https://chalaoshi.de)评分与这门课的均绩（查老师在墙外，要有代理；连不上只警告） |
 | `zju zdbk xk select\|drop <教学班号> [--yes]`、`xk reorder <班号>…` | 选课、退选、排志愿；默认送出前确认，只送一次并回查已选志愿，结果不明不自动重送（记录在 `~/.config/zju-learning/zdbk_xk_journal.jsonl`） |
+| `zju zdbk exchange [list\|show\|mine]` | 对外交流项目查询（只读）：列出可看项目（名额、已申、派出、截止日期，支持 `--open`、`--year`、`--term`、`--region`、`--country`、`--kind`、`--json`）／查单一项目详情（`show <项目代码>`）／查本人申请与各级审核状态（`mine`） |
 
 ## 安装
 
@@ -70,6 +71,10 @@ zju zdbk grades --scope domestic --scale 5
 zju zdbk plan --text               # 本人培养方案，打印 PDF 全文
 zju zdbk xk sections 信号与系统 --available
 zju zdbk xk select "(2026-2027-2)-XXXX-0000000-1"
+zju zdbk exchange list --open      # 目前开放报名的对外交流项目
+zju zdbk exchange list --year 2025-2026 --country 日本 --kind 交换生
+zju zdbk exchange show 20251278    # 单一交流项目详情（适用对象、名额、通知链接）
+zju zdbk exchange mine             # 本人的交流项目申请与审核进度
 ```
 
 输出目录的优先级：`--out` > 环境变量 `ZJU_OUT` > `~/.config/zju-learning/config.json` 的 `"out"` > `~/ZJU-Courses`。
