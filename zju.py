@@ -650,7 +650,7 @@ class Zju:
     def subtitle(self, sub_id: int) -> list[dict]:
         self.ensure(need_classroom=True)
         j = self.json(self.get("https://yjapi.cmc.zju.edu.cn/courseapi/v3/web-socket/search-trans-result",
-                               params={"sub_id": sub_id, "format": "json"}), "trans-result")
+                               headers=self.bearer(), params={"sub_id": sub_id, "format": "json"}), "trans-result")
         if j.get("code") == 10002:  # 未查询到语音数据：當天課程通常還沒轉完
             return []
         if j.get("code") != 0:
