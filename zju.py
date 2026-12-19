@@ -667,6 +667,7 @@ ZDBK_CAS = "https://zjuam.zju.edu.cn/cas/login?service=" + quote(f"{ZDBK}/xtgl/l
 ZDBK_JOURNAL = STATE_DIR / "zdbk_xk_journal.jsonl"  # 選退課寫入前後各記一筆，結果不明時拿來對帳
 GNMKDM = {"grades": "N5083", "major": "N908550", "plan": "N153020", "xk": "N253530", "exchange": "N10653005"}  # URL 的功能模組碼
 ZDBK_TERMS = {"1": "秋冬", "2": "春夏"}
+XK_PAGE_SIZE = 50
 GRADE_PASS = re.compile(r"^(优秀?|良好?|中等?|及格|合格|[ABCDP])$")  # 五級制教務網常只寫一個字
 
 
@@ -847,13 +848,30 @@ class Zdbk:
         return {"xnxq": c["xnxq"], "cx_zbgx": "and", "cx_ylcx": "1" if available else "0",
                 "cxtjList[0].cxlb": field, "cxtjList[0].cxgx": "like", "cxtjList[0].cxnr": keyword}
 
-    def xk_search(self, keyword: str, field: str = "kcmc", available: bool = False, size: int = 50) -> list[dict]:
+    def xk_search(self, keyword: str, field: str = "kcmc", available: bool = False,
+                  size: int = XK_PAGE_SIZE, *, start: int = 1) -> list[dict]:
         """全部課程搜尋（頁籤 xk_9）：回課程池列，xkkh 是課程池代號不是教學班。"""
         j = self.post_json(self.xk_url("cxZzxkGhbDdkcList"), GNMKDM["xk"],
-                           {**self.xk_search_form(keyword, field, available), "kspage": "1", "jspage": str(size)})
+                           {**self.xk_search_form(keyword, field, available),
+                            "kspage": str(start), "jspage": str(start + size - 1)})
         if not isinstance(j, list):
             raise ZjuError("課程搜尋沒有回列表")
         return j
+
+    def xk_search_all(self, keyword: str, field: str = "kcmc", available: bool = False) -> list[dict]:
+        """選課列表用起訖列號（含首尾），不同於 grid 的 queryModel。"""
+        rows, seen = [], set()
+        for page in range(1000):
+            batch = self.xk_search(keyword, field, available, start=1 + page * XK_PAGE_SIZE)
+            for row in batch:
+                key = (row.get("kcdm"), row.get("xkkh"))
+                if key in seen:
+                    raise ZjuError(f"「{keyword}」課程搜尋分頁重複，無法確認完整結果")
+                seen.add(key)
+                rows.append(row)
+            if len(batch) < XK_PAGE_SIZE:
+                return rows
+        raise ZjuError(f"「{keyword}」課程搜尋分頁超過上限")
 
     def xk_sections(self, course: dict, keyword: str, field: str = "kcmc") -> list[dict]:
         """某門課（搜尋結果的一列）底下的教學班；搜尋頁籤展開時要帶原搜尋條件。"""
@@ -963,6 +981,18 @@ CHALAOSHI = "https://chalaoshi.de"
 CHALAOSHI_INDEX = STATE_DIR / "chalaoshi-index.json"
 
 
+def parse_course_gpa(page: str) -> dict[str, dict]:
+    """查老師 /gpa 回傳 HTML；n 可能是「50+」而非整數。"""
+    pattern = (r"""<td\b[^>]*\bclass\s*=\s*["']course_name["'][^>]*>(.*?)</td>\s*"""
+               r"<td\b[^>]*>(.*?)</td>\s*<td\b[^>]*>(.*?)</td>")
+    out = {}
+    for name, score, n in re.findall(pattern, page, re.I | re.S):
+        m = re.fullmatch(r"(\d+(?:\.\d+)?)(?:\s*±\s*(\d+(?:\.\d+)?))?", zdbk_text(score))
+        if m and zdbk_text(name):
+            out[zdbk_text(name)] = {"gpa": float(m[1]), "sd": float(m[2]) if m[2] else None, "n": zdbk_text(n)}
+    return out
+
+
 class Chalaoshi:
     """牆外站：Zju.req 直連失敗會退環境 proxy。索引約 1 MB、一萬多位老師，快取 7 天，過期用 ETag 條件 GET；
     課程均績表（api 子域 /gpa?course=）每門課一次請求。連不上只警告，不擋選課查詢。"""
@@ -1018,7 +1048,7 @@ class Chalaoshi:
                 self._names.setdefault(re.sub(r"\s+", "", t["name"]), []).append(t)
         hits = self._names.get(re.sub(r"\s+", "", name), [])
         if len(hits) > 1 and college:
-            same = [t for t in hits if self.index()["colleges"].get(str(t["xy"])) == college]
+            same = [t for t in hits if self.index()["colleges"].get(str(t.get("xy"))) == college]
             if len(same) == 1:
                 return same
         return hits
@@ -1031,9 +1061,7 @@ class Chalaoshi:
         try:
             r = self.z.get("https://api.chalaoshi.de/gpa", params={"course": course})
             if r.status_code == 200:
-                for name, gpa, sd, n in re.findall(r'<td class="course_name">([^<]*)</td>\s*<td>([\d.]+)'
-                                                   r'(?:<span[^>]*>±([\d.]+)</span>)?</td>\s*<td>([^<]*)</td>', r.text):
-                    out[html.unescape(name).strip()] = {"gpa": float(gpa), "sd": float(sd) if sd else None, "n": n.strip()}
+                out = parse_course_gpa(r.text)
         except ZjuError as e:
             log(f"警告：查老師均績表取不到（{course}）：{str(e).splitlines()[0]}")
         self._gpa[course] = out
@@ -1050,8 +1078,8 @@ class Chalaoshi:
             hits = self.find(name, college)
             t = {"name": name}
             if len(hits) == 1:
-                rate = hits[0].get("rate", "")
-                t.update(rate=rate if re.fullmatch(r"\d+(\.\d+)?", rate or "") and float(rate) > 0 else None,
+                rate = str(hits[0].get("rate") or "")
+                t.update(rate=rate if re.fullmatch(r"\d+(\.\d+)?", rate) and float(rate) > 0 else None,
                          url=f"{CHALAOSHI}/t/{hits[0]['id']}/")
             elif hits:
                 t["same_name"] = len(hits)
@@ -1874,6 +1902,39 @@ def xk_credit(r: dict) -> str:
     return zdbk_text(r.get("xf")) or (parts[1] if len(parts) > 1 else "-")
 
 
+XK_FIELDS = ("kcdm", "kcmc", "kkxy", "kcxx", "xf", "xxq", "vxxq", "vsksj", "sksj", "jsxm",
+             "skdd", "rs", "yxrs", "kssj", "mxdx", "xkkh", "xkzy", "teachers")
+
+
+def xk_compact(row: dict) -> dict:
+    out = {k: row[k] for k in XK_FIELDS if k in row and row[k] not in ("", None)}
+    if "sections" in row:
+        out["sections"] = [xk_compact(s) for s in row["sections"]]
+    return out
+
+
+def xk_json(rows: list[dict], compact: bool):
+    if compact:
+        print(json.dumps([xk_compact(r) for r in rows], ensure_ascii=False, separators=(",", ":")))
+    else:
+        print(json.dumps(rows, ensure_ascii=False, indent=1))
+
+
+def xk_section_line(course: dict, section: dict) -> str:
+    r = {**course, **section}
+    teachers = []
+    for t in r["teachers"]:
+        label = t["name"]
+        if t.get("rate"):
+            label += f" {t['rate']}分"
+        if t.get("course_gpa"):
+            label += f" GPA{t['course_gpa']['gpa']:g}"
+        teachers.append(label)
+    return "\t".join(x for x in (xk_row(r, "xkkh", "kcmc"), xk_credit(r), "、".join(teachers),
+                                 zdbk_text(r.get("vsksj") or r.get("sksj")), zdbk_text(r.get("skdd")),
+                                 zdbk_text(r.get("rs"))) if x)
+
+
 def xk_find_section(zb: Zdbk, xkkh: str) -> dict:
     """教學班號 (學年-學期)-課程代碼-教師工號-序號 → 用課程代碼搜，再從教學班列表找回含 tabname 的那列。"""
     m = re.match(r"\((\d{4}-\d{4})-(\d+)\)-([^-]+)-", xkkh)
@@ -1889,6 +1950,7 @@ def xk_find_section(zb: Zdbk, xkkh: str) -> dict:
 
 def zdbk_xk(zb: Zdbk, a):
     act = a.action
+    compact = getattr(a, "compact", False)
     if act == "context":
         c = zb.xk_context()
         print(f"選課學期：{term_name(c['xn'], c['xq'])}（{c['xn']}-{c['xq']}）｜年級 {c['nj']}｜專業代碼 {c['zydm']}"
@@ -1901,22 +1963,32 @@ def zdbk_xk(zb: Zdbk, a):
             for r in rows:
                 r["teachers"] = ch.teachers(r, zdbk_text(r.get("kcmc")) if a.gpa else "", zdbk_text(r.get("kkxy")))
             if a.json:
-                print(json.dumps(rows, ensure_ascii=False, indent=1))
+                xk_json(rows, compact)
                 return
             rows.sort(key=lambda r: (zdbk_text(r.get("xkzyfz")) or zdbk_text(r.get("kcdm")), zdbk_text(r.get("xkzy"))))
             for r in rows:
                 state = {"1": "已選上", "0": "待篩選"}.get(zdbk_text(r.get("sxbj")), "?")
+                if compact:
+                    print(f"{state}\t{xk_row(r, 'xkzy')}\t{xk_section_line({}, r)}")
+                    continue
                 print(f"{state}\t志願{zdbk_text(r.get('xkzy')) or '-'}\t" + xk_row(r, "xkkh", "kcmc")
                       + "\t" + "；".join(map(teacher_label, r["teachers"])) + "\t" + xk_row(r, "sksj", "xf"))
+            if compact:
+                return
         cr = zb.xk_credits()
         print(f"選課學分：合計 {cr['total']}（長學期 {cr['regular']}，短學期 {cr['short']}）")
     elif act == "search":
-        rows = zb.xk_search(a.arg, a.field, a.available)
+        all_pages = getattr(a, "all", False)
+        search = zb.xk_search_all if all_pages else zb.xk_search
+        rows = search(a.arg, a.field, a.available)
+        if not all_pages and len(rows) == XK_PAGE_SIZE:
+            log(f"警告：已達 {XK_PAGE_SIZE} 筆，結果可能被截斷；加 --all 查全部")
         if a.json:
-            print(json.dumps(rows, ensure_ascii=False, indent=1))
+            xk_json(rows, compact)
             return
+        fields = ("xxq", "kkxy") if compact else ("xxq", "kclb", "kkxy")
         for r in rows:
-            print(xk_row(r, "kcdm", "kcmc") + f"\t{xk_credit(r)}\t" + xk_row(r, "xxq", "kclb", "kkxy"))
+            print(xk_row(r, "kcdm", "kcmc") + f"\t{xk_credit(r)}\t" + xk_row(r, *fields))
         if not rows:
             log("沒有符合的課程")
     elif act == "sections":
@@ -1931,6 +2003,10 @@ def zdbk_xk(zb: Zdbk, a):
             out.append({**course, "sections": secs})
             if a.json:
                 continue
+            if compact:
+                for s in secs:
+                    print(xk_section_line(course, s))
+                continue
             print(f"{zdbk_text(course.get('kcdm'))} {zdbk_text(course.get('kcmc'))}（{xk_credit(course)} 學分，"
                   f"{zdbk_text(course.get('xxq'))}，{zdbk_text(course.get('kkxy'))}）")
             for s in secs:
@@ -1938,7 +2014,7 @@ def zdbk_xk(zb: Zdbk, a):
                 print(f"    老師：{'；'.join(map(teacher_label, s['teachers'])) or '-'}")
                 print(f"    {xk_row(s, 'sksj')}｜{xk_row(s, 'skdd')}｜考試 {xk_row(s, 'kssj')}")
         if a.json:
-            print(json.dumps(out, ensure_ascii=False, indent=1))
+            xk_json(out, compact)
         elif not courses:
             log("沒有符合的課程")
     elif act in ("select", "drop"):
@@ -2398,6 +2474,8 @@ def main():
     y.add_argument("--field", default="kcmc", choices=["kcmc", "kcdm", "jsxm", "kclb", "sksj", "skdd", "kkxy"],
                    help="search/sections 搜哪個欄位（課名 kcmc、課程代碼 kcdm、教師 jsxm…，預設課名）")
     y.add_argument("--available", action="store_true", help="只看有餘量的")
+    y.add_argument("--all", action="store_true", help="search 自動翻頁查全部")
+    y.add_argument("--compact", action="store_true", help="search/sections/selected 精簡文字或 JSON")
     y.add_argument("--teacher", help="sections 只列這位教師的班")
     y.add_argument("--gpa", action="store_true", help="selected 也查每門課各老師的查老師均績（每門課一次請求）")
     y.add_argument("--yes", action="store_true", help="select/drop/reorder 不再詢問直接送出")
