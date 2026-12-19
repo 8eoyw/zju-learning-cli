@@ -1378,6 +1378,33 @@ def images_to_pdf(paths: list[Path], pdf: Path):
         tmp.unlink(missing_ok=True)
 
 
+def is_noise_slide(im) -> bool:
+    """過濾教室桌面截圖（高飽和桌布＋深色工作列＋右下角 QR）與純底色簽到 QR 畫面。"""
+    import numpy as np
+    from PIL import Image
+
+    arr = np.asarray(im.convert("RGB").resize((480, 270), Image.BOX), dtype=np.float32)
+    g = arr.mean(axis=2)
+    h, w = g.shape
+    if g.std() < 3:  # 全黑 / 全白過場
+        return True
+    sat = ((arr.max(axis=2) - arr.min(axis=2)) / (arr.max(axis=2) + 1)).mean()
+    bot_dark = (g[-max(1, h // 22):] < 70).mean()
+    br = g[int(h * 0.62):int(h * 0.94), int(w * 0.72):int(w * 0.92)]
+    b = br > 128
+    tx = (b[:, 1:] != b[:, :-1]).mean()
+    ty = (b[1:, :] != b[:-1, :]).mean()
+    if bot_dark > 0.70 and sat > 0.30 and tx > 0.06 and ty > 0.06:
+        return True
+    center = g[int(h * 0.22):int(h * 0.82), int(w * 0.30):int(w * 0.70)]
+    cb = center > 128
+    chi, clo = (center > 200).mean(), (center < 70).mean()
+    ctx = (cb[:, 1:] != cb[:, :-1]).mean()
+    cty = (cb[1:, :] != cb[:-1, :]).mean()
+    border = np.concatenate([g[:int(h * 0.15)].ravel(), g[int(h * 0.85):].ravel()])
+    return bool(chi > 0.22 and clo > 0.22 and (chi + clo) > 0.78 and ctx > 0.12 and cty > 0.12 and border.std() < 28)
+
+
 def dedup_slides(paths: list[Path], max_lost_cells: int = 2) -> list[Path]:
     """智雲截圖去重。智雲是對投影畫面定時截圖，同一頁會因動畫逐步出現、老師邊講邊寫、
     翻回前面而被截很多次。規則只有一條：一頁的筆畫若全都還在後面那頁（或之前留下的某頁）裡，
@@ -1398,15 +1425,16 @@ def dedup_slides(paths: list[Path], max_lost_cells: int = 2) -> list[Path]:
 
     def prep(p):
         with Image.open(p) as im:
+            noise = is_noise_slide(im)
             g = im.convert("L").resize((W, H), Image.BOX)
         f = np.asarray(g, dtype=np.int16)
-        return f, strokes(f)
+        return f, strokes(f), noise
 
     def strokes(f):
         bg = Image.fromarray(f.astype(np.uint8)).filter(ImageFilter.MedianFilter(15))
         return np.abs(f - np.asarray(bg, dtype=np.int16)) > T
 
-    frames, raw = zip(*map(prep, paths))
+    frames, raw, noisy = zip(*map(prep, paths))
     frames = np.stack(frames)
     med = np.median(frames, axis=0).astype(np.int16)
     # 版面 = 八成以上的頁在那裡都一樣的筆畫；只看中位數的話，一張講了半堂課的投影片會被當成版面
@@ -1419,7 +1447,7 @@ def dedup_slides(paths: list[Path], max_lost_cells: int = 2) -> list[Path]:
 
     keep: list[int] = []
     for j in range(len(frames)):
-        if frames[j].std() < 3:  # 全黑 / 全白過場
+        if noisy[j]:  # 全黑 / 全白過場、教室桌面＋QR、簽到 QR
             continue
         if keep and lost(keep[-1], [j])[0] <= max_lost_cells:
             keep[-1] = j  # 前一張是這張的子集（動畫沒跑完、還沒寫完）→ 換成較完整的這張
