@@ -31,9 +31,10 @@
 | `zju transcript --course <id> \| --days N` | 語音轉錄 → `<課程>/轉錄/<堂>.txt\|srt\|md` |
 | `zju zdbk grades [--scope abroad\|domestic] [--scale 5\|4.3] [--term 2025-2026-1]` | 本科教務網（zdbk）全部成績、各學期與總 GPA、主修 GPA、已獲學分，最後附四種口徑對照。`--scope abroad`（預設）：掛科後重修過的只算重修那次；`domestic`：浙大發本〔2022〕24號，重修每次都計入。`--scale 4.3`（預設，2022 級起出國用，換算照《浙江大學本科課程成績評定與管理辦法》）或 `5`。補考紀錄另外標示；本學期沒評教會提示 |
 | `zju zdbk plan [--major 名稱 --year 2024] [--list --college 學院] [--text]` | 培養方案：專業、學分、學位、核心課，完整 PDF 存到 `<輸出目錄>/zdbk/` |
-| `zju zdbk xk context\|selected\|credits` | 自主選課：選課學期與頁籤／已選志願（已選上、待篩選、志願順序，附老師的查老師評分，`--gpa` 加查均績）／選課學分 |
-| `zju zdbk xk search\|sections 關鍵字 [--field kcdm\|jsxm…] [--available] [--teacher 教師]` | 搜課／列教學班：時間、地點、考試時間、餘量／容量、待定人數與「N 進 1」；每位老師附[查老師](https://chalaoshi.de)評分與這門課的均績（查老師在牆外，要有代理；連不上只警告） |
+| `zju zdbk xk context\|selected\|credits` | 自主選課：選課學期與頁籤／已選志願（已選上、待篩選、志願順序，附老師的查老師評分，`--gpa` 加查均績、`--compact` 精簡輸出）／選課學分 |
+| `zju zdbk xk search\|sections 關鍵字 [--field kcdm\|jsxm…] [--available] [--teacher 教師] [--compact] [--all]` | 搜課／列教學班：時間、地點、考試時間、餘量／容量、待定人數與「N 進 1」；每位老師附[查老師](https://chalaoshi.de)評分與這門課的均績（查老師在牆外，要有代理；連不上只警告）。`--compact` 精簡文字／JSON 輸出（剝除 `queryModel`、`userModel` 等冗餘欄位）；`search` 達單頁上限會在 stderr 提醒截斷，`--all` 依 `kspage`/`jspage` 自動翻頁 |
 | `zju zdbk xk select\|drop <教學班號> [--yes]`、`xk reorder <班號>…` | 選課、退選、排志願；預設送出前確認，只送一次並回查已選志願，結果不明不自動重送（紀錄在 `~/.config/zju-learning/zdbk_xk_journal.jsonl`） |
+| `xk_cache.py dump\|filter` | 獨立離線選課快取腳本：`dump` 以單一 ZDBK 會話批次抓課程與教學班（可加 `--include-chalaoshi` 優先走 proxy 抓查老師 HTML 均績表）；`filter` 純離線 0 請求依學分、均績、校區、排除關鍵字與現有課表衝堂（含春夏＋單雙週）篩選並輸出精簡 Markdown 表 |
 | `zju zdbk exchange [list\|show\|mine]` | 對外交流項目查詢（唯讀）：列出可看項目（名額、已申、派出、截止日期，支援 `--open`、`--year`、`--term`、`--region`、`--country`、`--kind`、`--json`）／查單一項目詳情（`show <項目代碼>`）／查本人申請與各級審核狀態（`mine`） |
 
 ## 安裝
@@ -69,8 +70,10 @@ zju transcript --days 1 --format md
 zju zdbk grades --term 2025-2026   # 某學年成績與 GPA（預設出國口徑、4.3 分制）
 zju zdbk grades --scope domestic --scale 5
 zju zdbk plan --text               # 本人培養方案，印出 PDF 全文
-zju zdbk xk sections 信号与系统 --available
+zju zdbk xk sections 信号与系统 --available --compact
 zju zdbk xk select "(2026-2027-2)-XXXX-0000000-1"
+python3 xk_cache.py dump --out courses.json --include-chalaoshi --proxy http://127.0.0.1:7897
+python3 xk_cache.py filter --cache courses.json --credits 1.5 --min-gpa 4.2 --exclude 物联网,智联网 --against-selected selected.json
 zju zdbk exchange list --open      # 目前開放報名的對外交流項目
 zju zdbk exchange list --year 2025-2026 --country 日本 --kind 交换生
 zju zdbk exchange show 20251278    # 單一交流項目詳情（適用對象、名額、通知連結）
