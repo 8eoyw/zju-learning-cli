@@ -33,6 +33,7 @@ from __future__ import annotations
 
 import argparse
 import datetime as dt
+from zoneinfo import ZoneInfo
 import html
 import json
 import os
@@ -623,10 +624,13 @@ class Zju:
         return subs
 
     def ppt_urls(self, course_id: int, sub_id: int) -> list[str]:
+        return [u for u, _ in self.ppt_items(course_id, sub_id)]
+
+    def ppt_items(self, course_id: int, sub_id: int) -> list[tuple[str, int | None]]:
         """智雲 PPT 截圖。API 不守 per_page：常一頁就回全部、下一頁再重複一次
         （ZLA 假設每頁 ≤100 會在 >100 張時卡死重試）→ 按序去重，湊滿 total 或遇到沒新東西就停。"""
         self.ensure(need_classroom=True)
-        urls: list[str] = []
+        urls: list[tuple[str, int | None]] = []
         seen: set[str] = set()
         page = 1
         while True:
@@ -639,7 +643,8 @@ class Zju:
                 u = json.loads(p["content"]).get("pptimgurl")
                 if u and u not in seen:
                     seen.add(u)
-                    urls.append(u)
+                    sec = p.get("created_sec")
+                    urls.append((u, int(sec) if str(sec or "").isdigit() else None))  # 開課後第幾秒截的
                     added += 1
             if len(urls) >= total or added == 0 or page >= 50:
                 if len(urls) < total:
@@ -1378,11 +1383,72 @@ def images_to_pdf(paths: list[Path], pdf: Path):
         tmp.unlink(missing_ok=True)
 
 
-def is_noise_slide(im) -> bool:
-    """過濾教室桌面截圖（高飽和桌布＋深色工作列＋右下角 QR）與純底色簽到 QR 畫面。"""
+def _runs(line):
+    import numpy as np
+
+    idx = np.flatnonzero(np.diff(line.astype(np.int8))) + 1
+    starts = np.concatenate(([0], idx))
+    lengths = np.diff(np.concatenate((starts, [len(line)])))
+    return starts, lengths, line[starts]
+
+
+def has_qr(im, width: int = 1280) -> bool:
+    """畫面裡有沒有 QR code：找三個 1:1:3:1:1 的定位方塊（橫向、直向都要對），而且排成直角。
+    簽到 QR 開在瀏覽器視窗裡、教室桌面右下角的 QR 都抓得到，跟背景是什麼無關。"""
     import numpy as np
     from PIL import Image
 
+    g = im.convert("L")
+    if g.width > width:
+        g = g.resize((width, round(g.height * width / g.width)), Image.BOX)
+    b = np.asarray(g, dtype=np.int16) < 110
+    ratio = np.array([1, 1, 3, 1, 1])
+
+    def fits(w, unit, slack):
+        return bool(np.all(np.abs(w - ratio * unit) <= np.maximum(unit * slack, 1.2)))
+
+    found = []
+    for y in range(0, b.shape[0], 2):
+        st, ln, val = _runs(b[y])
+        for k in range(len(ln) - 4):
+            if not val[k]:
+                continue
+            w = ln[k:k + 5]
+            unit = w.sum() / 7.0
+            if unit < 1.5 or not fits(w, unit, 0.7):
+                continue
+            x = int(st[k + 2] + ln[k + 2] / 2)
+            cs, cl, cv = _runs(b[:, x])
+            i = np.searchsorted(cs, y, side="right") - 1
+            if 2 <= i < len(cl) - 2 and cv[i] and fits(cl[i - 2:i + 3], unit, 0.9):
+                for c in found:
+                    if abs(c[0] - y) <= 3 * unit and abs(c[1] - x) <= 3 * unit:
+                        c[3] += 1
+                        break
+                else:
+                    found.append([y, x, unit, 1])
+    cen = [c for c in found if c[3] >= 2]
+    for i in range(len(cen)):
+        for j in range(i + 1, len(cen)):
+            for k in range(j + 1, len(cen)):
+                pts = (cen[i], cen[j], cen[k])
+                us = [p[2] for p in pts]
+                if max(us) > 1.6 * min(us):
+                    continue
+                d = sorted(float(np.hypot(p[0] - q[0], p[1] - q[1]))
+                           for p, q in ((pts[0], pts[1]), (pts[0], pts[2]), (pts[1], pts[2])))
+                if d[0] > 10 * np.mean(us) and abs(d[0] - d[1]) < 0.2 * d[1] and abs(d[2] - d[0] * 2 ** 0.5) < 0.2 * d[2]:
+                    return True
+    return False
+
+
+def is_noise_slide(im) -> bool:
+    """過濾教室桌面截圖（高飽和桌布＋深色工作列＋右下角 QR）、純底色簽到 QR 畫面，以及任何含 QR code 的畫面。"""
+    import numpy as np
+    from PIL import Image
+
+    if has_qr(im):
+        return True
     arr = np.asarray(im.convert("RGB").resize((480, 270), Image.BOX), dtype=np.float32)
     g = arr.mean(axis=2)
     h, w = g.shape
@@ -1405,7 +1471,80 @@ def is_noise_slide(im) -> bool:
     return bool(chi > 0.22 and clo > 0.22 and (chi + clo) > 0.78 and ctx > 0.12 and cty > 0.12 and border.std() < 28)
 
 
-def dedup_slides(paths: list[Path], max_lost_cells: int = 2) -> list[Path]:
+def _gray_small(p):
+    import numpy as np
+    from PIL import Image
+
+    with Image.open(p) as im:
+        return np.asarray(im.convert("L").resize((256, 144), Image.BOX), dtype=np.float32)
+
+
+def _dhash(g, n=16):
+    import numpy as np
+    from PIL import Image
+
+    s = np.asarray(Image.fromarray(g.astype(np.uint8)).resize((n + 1, n), Image.BOX), dtype=np.int16)
+    return (s[:, 1:] > s[:, :-1]).ravel()
+
+
+def near_duplicate(ga, gb, total_max: float = 0.07, residual_max: float = 0.01) -> bool:
+    """同一個畫面、只差一塊浮動視窗／游標／時鐘？把兩張切成 18×32 格，平均灰階差 >6 的格算「變了」；
+    頂、底各一列（分頁列、工作列時鐘）不看。變的格 ≤7%，而且扣掉最大的一塊相連區域（彈出通知）
+    後幾乎沒有別的差異（≤1%）才算重複。標題差一個字（高通／低通）、公式不同的頁差異會散在好幾處，不會被併。"""
+    import numpy as np
+
+    d = np.abs(ga - gb).reshape(18, 8, 32, 8).mean(axis=(1, 3)) > 6
+    d[0] = d[-1] = False
+    total = int(d.sum())
+    if total > total_max * d.size:
+        return False
+    seen = np.zeros_like(d)
+    biggest = 0
+    for y, x in zip(*np.nonzero(d)):
+        if seen[y, x]:
+            continue
+        stack, size = [(y, x)], 0
+        seen[y, x] = True
+        while stack:
+            a, b = stack.pop()
+            size += 1
+            for dy in (-1, 0, 1):
+                for dx in (-1, 0, 1):
+                    p, q = a + dy, b + dx
+                    if 0 <= p < 18 and 0 <= q < 32 and d[p, q] and not seen[p, q]:
+                        seen[p, q] = True
+                        stack.append((p, q))
+        biggest = max(biggest, size)
+    return (total - biggest) <= residual_max * d.size
+
+
+def merge_near_duplicates(paths: list[Path], groups: list[list[int]]) -> list[list[int]]:
+    """第二輪：用感知雜湊（16×16 dHash）先篩，再用 near_duplicate 確認，把畫面相同的組併在一起
+    （含不相鄰的重複，如同一題前後投影兩次）。併到最早出現的位置；代表頁取筆跡較多（邊緣較多）的那張。"""
+    import numpy as np
+
+    reps = [g[0] for g in groups]
+    gray = {i: _gray_small(paths[i]) for i in reps}
+    hashes = {i: _dhash(gray[i]) for i in reps}
+    ink = {i: float((np.abs(np.diff(gray[i], axis=1)) > 30).sum()) for i in reps}
+    merged: list[list[int]] = []
+    for g in groups:
+        r = g[0]
+        for m in merged:
+            q = m[0]
+            if int((hashes[q] != hashes[r]).sum()) <= 48 and near_duplicate(gray[q], gray[r]):
+                if ink[r] > ink[q]:
+                    m[:] = [r, *m]
+                    m[1:] = sorted(set(m[1:]) | set(g[1:]))
+                else:
+                    m.extend(g)
+                break
+        else:
+            merged.append(list(g))
+    return merged
+
+
+def dedup_slide_groups(paths: list[Path], max_lost_cells: int = 2) -> list[list[int]]:
     """智雲截圖去重。智雲是對投影畫面定時截圖，同一頁會因動畫逐步出現、老師邊講邊寫、
     翻回前面而被截很多次。規則只有一條：一頁的筆畫若全都還在後面那頁（或之前留下的某頁）裡，
     它就是多餘的——所以連續的一串只留最後、最完整的一張，註記不會丟。
@@ -1421,7 +1560,7 @@ def dedup_slides(paths: list[Path], max_lost_cells: int = 2) -> list[Path]:
 
     T, W, H = 40, 512, 288  # 灰階門檻；解析度再低，細的手寫筆跡就糊掉看不見了
     if len(paths) < 2:
-        return list(paths)
+        return [[i] for i in range(len(paths))]
 
     def prep(p):
         with Image.open(p) as im:
@@ -1446,17 +1585,30 @@ def dedup_slides(paths: list[Path], max_lost_cells: int = 2) -> list[Path]:
         return (gone.reshape(len(js), H // 8, 8, W // 8, 8).sum(axis=(2, 4)) >= 4).sum(axis=(1, 2))
 
     keep: list[int] = []
+    groups: list[list[int]] = []  # 每組第一個是代表頁，其餘是被併掉的截圖（保留時間戳用）
     for j in range(len(frames)):
         if noisy[j]:  # 全黑 / 全白過場、教室桌面＋QR、簽到 QR
             continue
         if keep and lost(keep[-1], [j])[0] <= max_lost_cells:
             keep[-1] = j  # 前一張是這張的子集（動畫沒跑完、還沒寫完）→ 換成較完整的這張
+            groups[-1] = [j, *groups[-1]]
             continue
         # 翻回講過的頁、擦掉註記的乾淨版；近乎空白的頁什麼都「包含得住」，不拿來比
-        if keep and masks[j].sum() >= 400 and (lost(j, keep) <= max_lost_cells).any():
-            continue
+        if keep and masks[j].sum() >= 400:
+            hit = np.flatnonzero(lost(j, keep) <= max_lost_cells)
+            if len(hit):
+                groups[int(hit[0])].append(j)
+                continue
         keep.append(j)
-    return [paths[k] for k in keep] or list(paths)
+        groups.append([j])
+    if not groups:
+        return [[i] for i in range(len(paths))]
+    return merge_near_duplicates(paths, groups)
+
+
+def dedup_slides(paths: list[Path], max_lost_cells: int = 2) -> list[Path]:
+    """dedup_slide_groups 的相容介面：只回保留下來的頁。"""
+    return [paths[g[0]] for g in dedup_slide_groups(paths, max_lost_cells)]
 
 
 def tracked_courses() -> dict[str, str]:
@@ -1575,7 +1727,11 @@ def cmd_sync(a):
                 stem, dot, ext = name.rpartition(".")
                 name = f"{stem} ({uid}).{ext}" if dot else f"{name} ({uid})"
             rec = man.get(key)
+            # 平台上傳／發布時間（給下游依日期列出課件；檔案 mtime 只是同步那天）
+            published = u.get("created_at") or u.get("updated_at") or a_.get("start_time") or a_.get("created_at")
             if rec and (root / rec["path"]).exists():
+                if published and rec.get("published") != published and not a.dry_run:
+                    man.put(key, {**rec, "published": published})
                 skipped += 1
                 continue
             size = u.get("size") or 0
@@ -1590,7 +1746,7 @@ def cmd_sync(a):
                 new += 1
                 total += size
                 continue
-            jobs.append((key, uid, rid, cdir / name, a_))
+            jobs.append((key, uid, rid, cdir / name, dict(a_, _published=published)))
 
     limit = a.max_size * 2**20 if a.max_size else None
 
@@ -1607,8 +1763,11 @@ def cmd_sync(a):
             act = a_.get("title", "")
             try:
                 dest, src = f.result()
-                man.put(key, {"path": str(dest.relative_to(root)), "rid": rid, "source": src,
-                              "activity": act, "at": dt.datetime.now().isoformat(timespec="seconds")})
+                rec = {"path": str(dest.relative_to(root)), "rid": rid, "source": src,
+                       "activity": act, "at": dt.datetime.now().isoformat(timespec="seconds")}
+                if a_.get("_published"):
+                    rec["published"] = a_["_published"]
+                man.put(key, rec)
                 new += 1
                 print(f"[{src}] {dest.relative_to(root)}", flush=True)
             except TooBig as e:
@@ -2328,7 +2487,8 @@ def ppt_one(z: Zju, a, root: Path, s: dict):
     if pdf.exists() and not a.force:
         log(f"[略過] {pdf.relative_to(root)}")
         return
-    urls = z.ppt_urls(s["course_id"], s["sub_id"])
+    items = z.ppt_items(s["course_id"], s["sub_id"])
+    urls = [u for u, _ in items]
     if not urls:
         log(f"[無PPT] {s['course_name']} {s['sub_name']}")
         return
@@ -2347,15 +2507,41 @@ def ppt_one(z: Zju, a, root: Path, s: dict):
 
         with ThreadPoolExecutor(max_workers=8) as pool:
             paths = list(pool.map(grab, enumerate(urls)))  # map 保序 = 頁序
-        pages = dedup_slides(paths) if a.dedup else paths
+        groups = dedup_slide_groups(paths) if a.dedup else [[i] for i in range(len(paths))]
+        pages = [paths[g[0]] for g in groups]
         cdir.mkdir(parents=True, exist_ok=True)
         images_to_pdf(pages, pdf)
+        write_page_times(pdf, groups, [sec for _, sec in items], s.get("begin") or 0)
         if a.keep_images:  # 留全部原圖，去重只影響 PDF
             shutil.copytree(tmpdir, cdir / safe_name(s["sub_name"]), dirs_exist_ok=True)
         note = f"，去重前 {len(paths)}" if len(pages) != len(paths) else ""
         print(f"[PDF] {pdf.relative_to(root)}（{len(pages)} 頁{note}）")
     finally:
         shutil.rmtree(tmpdir, ignore_errors=True)
+
+
+def write_page_times(pdf: Path, groups: list[list[int]], secs: list, begin: int):
+    """<pdf>.pages.json：每頁對應哪些原始截圖、各在幾點截的（被去重併掉的截圖時間也留著）。"""
+    if begin > 10**12:  # 毫秒
+        begin //= 1000
+
+    def clock(i):
+        sec = secs[i] if i < len(secs) else None
+        if sec is None:
+            return None
+        if begin:
+            return dt.datetime.fromtimestamp(begin + sec, ZoneInfo("Asia/Shanghai")).strftime("%H:%M")
+        return f"+{sec // 60}:{sec % 60:02d}"
+
+    pages = []
+    for n, g in enumerate(groups, 1):
+        frames = sorted(g)
+        times = [t for t in (clock(i) for i in frames) if t]
+        pages.append({"page": n, "frames": frames, "times": list(dict.fromkeys(times))})
+    side = pdf.with_name(pdf.name + ".pages.json")
+    tmp = side.with_name(".part-" + side.name)
+    tmp.write_text(json.dumps({"frames_total": len(secs), "pages": pages}, ensure_ascii=False, indent=1))
+    os.replace(tmp, side)
 
 
 def cmd_transcript(a):

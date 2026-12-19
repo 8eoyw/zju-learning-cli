@@ -1,5 +1,6 @@
 """不連網的單元測試：python -m unittest discover tests（需 requests / img2pdf / pillow / numpy）。"""
 import importlib.util
+import json
 import tempfile
 import unittest
 
@@ -59,6 +60,92 @@ class Offline(unittest.TestCase):
                 paths.append(p)
             kept = zju.dedup_slides(paths)
         self.assertEqual([p.stem for p in kept], ["0001", "0004"])
+
+    @staticmethod
+    def _qr_image(bg=(40, 90, 160)):
+        """畫一個假 QR：三個 7×7 定位方塊＋亂數模組，放在有顏色的視窗畫面中間。"""
+        import random
+
+        from PIL import Image, ImageDraw
+
+        im = Image.new("RGB", (1280, 720), bg)
+        d = ImageDraw.Draw(im)
+        d.rectangle([380, 120, 900, 640], fill=(255, 255, 255))
+        m, x0, y0, n = 12, 470, 210, 29
+        rnd = random.Random(7)
+        for r in range(n):
+            for c in range(n):
+                if rnd.random() < 0.5:
+                    d.rectangle([x0 + c * m, y0 + r * m, x0 + (c + 1) * m - 1, y0 + (r + 1) * m - 1], fill=0)
+        for fx, fy in ((0, 0), (n - 7, 0), (0, n - 7)):
+            X, Y = x0 + fx * m, y0 + fy * m
+            d.rectangle([X - m, Y - m, X + 8 * m - 1, Y + 8 * m - 1], fill=(255, 255, 255))
+            d.rectangle([X, Y, X + 7 * m - 1, Y + 7 * m - 1], fill=0)
+            d.rectangle([X + m, Y + m, X + 6 * m - 1, Y + 6 * m - 1], fill=(255, 255, 255))
+            d.rectangle([X + 2 * m, Y + 2 * m, X + 5 * m - 1, Y + 5 * m - 1], fill=0)
+        return im
+
+    def test_has_qr(self):
+        from PIL import Image, ImageDraw
+
+        self.assertTrue(zju.has_qr(self._qr_image()))
+        self.assertTrue(zju.is_noise_slide(self._qr_image()))
+        plain = Image.new("RGB", (1280, 720), "white")
+        d = ImageDraw.Draw(plain)
+        for y in range(80, 700, 40):  # 方格紙（波特圖底）不能被當成 QR
+            d.line([(60, y), (1220, y)], fill=(120, 120, 120), width=2)
+        for x in range(60, 1220, 40):
+            d.line([(x, 80), (x, 700)], fill=(120, 120, 120), width=2)
+        self.assertFalse(zju.has_qr(plain))
+
+    def test_dedup_near_duplicate_screens(self):
+        """同一畫面前後截兩次（中間隔很多頁、一張多了彈出通知、時鐘不同）要併掉並保留兩個時間；
+        標題只差一個字或公式不同的頁不能併。"""
+        from PIL import Image, ImageDraw
+
+        def screen(title_w, popup=False, clock=0, formula=0, extra=None):
+            im = Image.new("RGB", (1280, 720), (235, 235, 235))
+            d = ImageDraw.Draw(im)
+            d.rectangle([0, 0, 1280, 30], fill=(60, 60, 60))  # 分頁列
+            d.rectangle([0, 690, 1280, 720], fill=(30, 30, 30))  # 工作列
+            d.rectangle([1180 + clock * 10, 698, 1240, 712], fill=(200, 200, 200))  # 時鐘
+            d.rectangle([120, 70, 120 + title_w, 100], fill=(20, 20, 20))
+            for i in range(5):
+                d.rectangle([140, 160 + 80 * i, 140 + 700 - 60 * ((i + formula) % 4), 180 + 80 * i], fill=(0, 0, 0))
+            if extra:
+                for box in extra:
+                    d.rectangle(box, fill=(0, 0, 0))
+            if popup:  # Chrome 更新通知
+                d.rectangle([980, 60, 1260, 220], fill=(250, 250, 250), outline=(90, 90, 90))
+                d.rectangle([1000, 80, 1200, 95], fill=(40, 40, 40))
+                d.rectangle([1100, 180, 1240, 205], fill=(30, 90, 200))
+            return im
+
+        other = [(i * 37 % 900 + 100, 150 + i * 30, i * 37 % 900 + 260, 170 + i * 30) for i in range(12)]
+        pages = [
+            screen(500, popup=True, clock=0),                # 0 07:56，有彈窗
+            screen(300, formula=1, extra=other[:4]),         # 1 別頁
+            screen(300, formula=1, extra=other[:4] + [(700, 600, 1100, 640)]),  # 2 = 1 再多一塊（動畫下一步）→ 舊規則留較完整的 2
+            screen(420, formula=2, extra=other[4:9]),        # 3 別頁
+            screen(500, popup=False, clock=3),               # 4 08:15 同一畫面 → 併進 0
+            self._qr_image(),                                # 5 簽到 QR → 丟掉
+        ]
+        with tempfile.TemporaryDirectory() as d:
+            paths = []
+            for i, im in enumerate(pages):
+                p = Path(d) / f"{i:04d}.jpg"
+                im.save(p, quality=88)
+                paths.append(p)
+            groups = zju.dedup_slide_groups(paths)
+            self.assertEqual(sorted(sorted(g) for g in groups), [[0, 4], [1, 2], [3]])
+            self.assertEqual(len(zju.dedup_slides(paths)), 3)
+            pdf = Path(d) / "x.pdf"
+            zju.write_page_times(pdf, groups, [476, 900, 1000, 1100, 1615, 1700], 1797551600)
+            side = json.loads((Path(d) / "x.pdf.pages.json").read_text())
+            first = side["pages"][0]
+            self.assertEqual(first["frames"], [0, 4])
+            self.assertEqual(len(first["times"]), 2)
+            self.assertEqual(side["frames_total"], 6)
 
     def test_srt(self):
         out = zju.render_transcript([{"BeginSec": 61.5, "EndSec": 63, "Text": "你好"}], "srt", "t")
