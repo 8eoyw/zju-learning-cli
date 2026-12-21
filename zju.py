@@ -1217,7 +1217,7 @@ def local_time(iso: str | None, fmt: str = "%m-%d %H:%M") -> str:
         return iso
     if d.tzinfo is None:
         d = d.replace(tzinfo=CST)
-    return d.astimezone().strftime(fmt)
+    return d.astimezone(CST).strftime(fmt)  # 主機時區可能是 UTC（伺服器），一律顯示上海時間
 
 
 def match_courses(courses: list[dict], keys: list[str], include_all: bool) -> list[dict]:
