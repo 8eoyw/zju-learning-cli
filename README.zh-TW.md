@@ -30,6 +30,7 @@
 | `zju ppt --course <id> \| --days N [--dedup]` | 智雲 PPT 截圖 → `<課程>/智雲PPT/<堂>.pdf` |
 | `zju transcript --course <id> \| --days N` | 語音轉錄 → `<課程>/轉錄/<堂>.txt\|srt\|md` |
 | `zju zdbk grades [--scope abroad\|domestic] [--scale 5\|4.3] [--term 2025-2026-1]` | 本科教務網（zdbk）全部成績、各學期與總 GPA、主修 GPA、已獲學分，最後附四種口徑對照。`--scope abroad`（預設）：掛科後重修過的只算重修那次；`domestic`：浙大發本〔2022〕24號，重修每次都計入。`--scale 4.3`（預設，2022 級起出國用，換算照《浙江大學本科課程成績評定與管理辦法》）或 `5`。補考紀錄另外標示；本學期沒評教會提示 |
+| `zju zdbk exams [--term 2026-2027-1] [--json]` | 期中、期末考試時間、地點與座位；預設只列還沒考的，指定學期時含已考完與沒排時間的課 |
 | `zju zdbk plan [--major 名稱 --year 2024] [--list --college 學院] [--text]` | 培養方案：專業、學分、學位、核心課，完整 PDF 存到 `<輸出目錄>/zdbk/` |
 | `zju zdbk xk context\|selected\|credits` | 自主選課：選課學期與頁籤／已選志願（已選上、待篩選、志願順序，附老師的查老師評分，`--gpa` 加查均績、`--compact` 精簡輸出）／選課學分 |
 | `zju zdbk xk search\|sections 關鍵字 [--field kcdm\|jsxm…] [--available] [--teacher 教師] [--compact] [--all]` | 搜課／列教學班：時間、地點、考試時間、餘量／容量、待定人數與「N 進 1」；每位老師附[查老師](https://chalaoshi.de)評分與這門課的均績（查老師在牆外，要有代理；連不上只警告）。`--compact` 精簡文字／JSON 輸出（剝除 `queryModel`、`userModel` 等冗餘欄位）；`search` 達單頁上限會在 stderr 提醒截斷，`--all` 依 `kspage`/`jspage` 自動翻頁 |

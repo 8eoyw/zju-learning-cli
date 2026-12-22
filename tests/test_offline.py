@@ -407,6 +407,16 @@ class Offline(unittest.TestCase):
         self.assertEqual(zju.pending_label({"rs": "10/60", "yxrs": "3~25"}), "餘量/容量 10/60｜待定 本專業 3／全部 25（2.50 進 1）")
         self.assertEqual(zju.pending_label({"rs": "-4/60", "yxrs": "0~0"}), "餘量/容量 -4/60｜待定 本專業 0／全部 0（已滿）")
 
+    def test_zdbk_exam_row(self):
+        row = zju.exam_row({"xkkh": "(2026-2027-2)-MATH1232G-0003137-1", "kcmc": "线性代数（甲）", "xf": "3.5",
+                            "qzkssj": "2027年4月8日(8:00-10:00)", "kssj": "夏第3天(10:30-12:30)", "jsmc": "东1-101", "zwxh": "7"})
+        self.assertEqual((row["term"], row["code"], row["credits"]), ("2026-2027-2", "MATH1232G", 3.5))
+        mid, final = row["exams"]
+        self.assertEqual((mid["kind"], mid["start"], mid["end"]), ("期中", "2027-04-08T08:00", "2027-04-08T10:00"))
+        self.assertEqual((final["kind"], final["date"], final["start"], final["raw"], final["place"], final["seat"]),
+                         ("期末", "", "", "夏第3天(10:30-12:30)", "东1-101", "7"))
+        self.assertEqual(zju.exam_row({"xkkh": "(2026-2027-1)-X-1-1", "kcmc": "飞盘", "kssj": None})["exams"], [])
+
     def test_zdbk_expired(self):
         def resp(code, loc="", ctype="text/html", body=""):
             r = requests.Response()

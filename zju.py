@@ -792,6 +792,12 @@ class Zdbk:
                 "major": mark_retaken([grade_row(r) for r in major if zdbk_text(r.get("xdbj")) == "1"]),
                 "evaluation_pending": pending}
 
+    # ---- 考試 ----
+
+    def exams(self) -> list[dict]:
+        """全部修讀課程的考試安排（含還沒排時間的課）。模組碼 index：這個接口不需要 su。"""
+        return [exam_row(r) for r in self.grid("xskscx/kscx_cxXsgrksIndex.html", "index", {})]
+
     # ---- 培養方案 ----
 
     def plans(self, year: str = "", keyword: str = "") -> list[dict]:
@@ -1988,7 +1994,47 @@ def term_name(year: str, term: str) -> str:
 
 def cmd_zdbk(a):
     zb = Zdbk()
-    {"grades": zdbk_grades, "plan": zdbk_plan, "xk": zdbk_xk, "exchange": zdbk_exchange}[a.zcmd](zb, a)
+    {"grades": zdbk_grades, "exams": zdbk_exams, "plan": zdbk_plan, "xk": zdbk_xk, "exchange": zdbk_exchange}[a.zcmd](zb, a)
+
+
+EXAM_DATE = re.compile(r"(\d{4})\s*[年/.-]\s*(\d{1,2})\s*[月/.-]\s*(\d{1,2})")
+EXAM_TIME = re.compile(r"(\d{1,2}:\d{2})\s*[-–—~～至]\s*(\d{1,2}:\d{2})")
+
+
+def exam_row(r: dict) -> dict:
+    """一門課一列；期中（qz 開頭欄位）、期末各一筆。校曆未定時教務網只給「第 N 天」，start 留空、原文在 raw。"""
+    m = re.match(r"\((\d{4}-\d{4})-(\d+)\)-([^-]+)", zdbk_text(r.get("xkkh")))
+    exams = []
+    for kind, when, place, seat in (("期中", "qzkssj", "qzjsmc", "qzzwxh"), ("期末", "kssj", "jsmc", "zwxh")):
+        raw = zdbk_text(r.get(when))
+        if not raw:
+            continue
+        d, t = EXAM_DATE.search(raw), EXAM_TIME.search(raw)
+        day = "{}-{:0>2}-{:0>2}".format(*d.groups()) if d else ""
+        start, end = (f"{day}T{x:0>5}" for x in t.groups()) if d and t else ("", "")
+        exams.append({"kind": kind, "date": day, "start": start, "end": end, "raw": raw,
+                      "place": zdbk_text(r.get(place)), "seat": zdbk_text(r.get(seat))})
+    return {"name": zdbk_text(r.get("kcmc")), "class_id": zdbk_text(r.get("xkkh")),
+            "code": m.group(3) if m else "", "term": f"{m.group(1)}-{m.group(2)}" if m else "",
+            "credits": float(zdbk_text(r.get("xf")) or 0), "exams": exams}
+
+
+def zdbk_exams(zb: Zdbk, a):
+    rows = [r for r in zb.exams() if not a.term or r["term"].startswith(a.term)]
+    if a.json:
+        print(json.dumps(rows, ensure_ascii=False, indent=1))
+        return
+    today = dt.datetime.now(CST).strftime("%Y-%m-%d")
+    dated = sorted((e["start"] or e["date"] or "9999", r["name"], e) for r in rows for e in r["exams"]
+                   if a.term or not e["date"] or e["date"] >= today)
+    for _, name, e in dated:
+        print(f"{e['raw']}\t{name}\t{e['kind']}\t{e['place'] or '地點未公布'}\t座位 {e['seat'] or '-'}")
+    if not dated:
+        print("沒有符合的考試安排（--term 2026-2027-1 可看指定學期，含已考完的）")
+    if a.term:
+        missing = [r["name"] for r in rows if not r["exams"]]
+        if missing:
+            print(f"教務網沒有排時間：{'、'.join(missing)}")
 
 
 GPA_SCOPES = {"abroad": "出國（掛科後重修過的只算重修那次）", "domestic": "國內（浙大發本〔2022〕24號，重修每次都計入）"}
@@ -2666,13 +2712,16 @@ def main():
     x.add_argument("--json", action="store_true")
     x.set_defaults(fn=cmd_rollcall)
 
-    x = sp.add_parser("zdbk", help="本科教學管理信息服務平台：grades / plan / xk / exchange")
+    x = sp.add_parser("zdbk", help="本科教學管理信息服務平台：grades / exams / plan / xk / exchange")
     zp = x.add_subparsers(dest="zcmd", required=True)
     y = zp.add_parser("grades", help="全部成績、各學期與總 GPA、主修 GPA、已獲學分；出國／國內、五分／4.3 可切換")
     y.add_argument("--scope", choices=["abroad", "domestic"], default="abroad",
                    help="abroad：掛科後重修過的只算重修那次（預設）；domestic：校內規則，重修每次都計入")
     y.add_argument("--scale", choices=["5", "4.3"], default="4.3", help="績點分制（預設 4.3，2022 級起出國用）")
     y.add_argument("--term", help="只看某學年或學期，如 2025-2026 或 2025-2026-1（1 秋冬、2 春夏）")
+    y.add_argument("--json", action="store_true")
+    y = zp.add_parser("exams", help="考試時間、地點、座位（期中、期末）；預設只列還沒考的")
+    y.add_argument("--term", help="看某學年或學期（含已考完、沒排時間的），如 2026-2027-1（1 秋冬、2 春夏）")
     y.add_argument("--json", action="store_true")
     y = zp.add_parser("plan", help="培養方案：預設本人方案並下載完整 PDF")
     y.add_argument("--major", help="看別的專業（名稱片段）")
