@@ -2530,14 +2530,24 @@ def cmd_ppt(a):
 def ppt_one(z: Zju, a, root: Path, s: dict):
     cdir = root / safe_name(s["course_name"]) / "智雲PPT"
     pdf = cdir / f"{safe_name(s['sub_name'])}.pdf"
-    if pdf.exists() and not a.force:
-        log(f"[略過] {pdf.relative_to(root)}")
+    if not a.force and not class_over(s, time.time()):
+        log(f"[未下課] {s['course_name']} {s['sub_name']}")  # 截圖還在增加，現在抓只有半份
         return
     items = z.ppt_items(s["course_id"], s["sub_id"])
     urls = [u for u, _ in items]
     if not urls:
         log(f"[無PPT] {s['course_name']} {s['sub_name']}")
         return
+    if pdf.exists() and not a.force:
+        have = ppt_frames(pdf)
+        if have is None:  # 舊版抓的，沒有記錄張數：下課前寫的一定不完整
+            stale = not class_over(s, pdf.stat().st_mtime)
+        else:
+            stale = len(urls) > have  # 變少不重抓：智雲會刪舊資料，留著比較完整的
+        if not stale:
+            log(f"[略過] {pdf.relative_to(root)}")
+            return
+        log(f"[補抓] {pdf.relative_to(root)}（截圖 {'?' if have is None else have} → {len(urls)}）")
     tmpdir = Path(tempfile.mkdtemp(prefix="zju-ppt-"))
     try:
         def grab(iu):
@@ -2556,6 +2566,7 @@ def ppt_one(z: Zju, a, root: Path, s: dict):
         groups = dedup_slide_groups(paths) if a.dedup else [[i] for i in range(len(paths))]
         pages = [paths[g[0]] for g in groups]
         cdir.mkdir(parents=True, exist_ok=True)
+        keep_old_ppt(root, pdf)
         images_to_pdf(pages, pdf)
         write_page_times(pdf, groups, [sec for _, sec in items], s.get("begin") or 0)
         if a.keep_images:  # 留全部原圖，去重只影響 PDF
@@ -2564,6 +2575,35 @@ def ppt_one(z: Zju, a, root: Path, s: dict):
         print(f"[PDF] {pdf.relative_to(root)}（{len(pages)} 頁{note}）")
     finally:
         shutil.rmtree(tmpdir, ignore_errors=True)
+
+
+def class_over(s: dict, now: float) -> bool:
+    """這堂下課了沒（沒有時間資料的當作已下課）。"""
+    over = s.get("over") or 0
+    if over > 10**12:  # 毫秒
+        over //= 1000
+    return now >= over
+
+
+def ppt_frames(pdf: Path) -> int | None:
+    """上次抓這份 PDF 時智雲有幾張截圖（去重前）；沒有記錄回 None。"""
+    try:
+        n = json.loads(pdf.with_name(pdf.name + ".pages.json").read_text()).get("frames_total")
+    except (OSError, ValueError, AttributeError):
+        return None
+    return n if isinstance(n, int) else None
+
+
+def keep_old_ppt(root: Path, pdf: Path):
+    """重抓前把舊版複製到 <root>/.old/<課程>/智雲PPT/（放課程資料夾外，免得被當成課件），檔名加上當初抓的時間。"""
+    if not pdf.exists():
+        return
+    old = root / ".old" / pdf.parent.relative_to(root)
+    old.mkdir(parents=True, exist_ok=True)
+    stamp = dt.datetime.fromtimestamp(pdf.stat().st_mtime).strftime("%Y%m%d-%H%M%S")
+    for f in (pdf, pdf.with_name(pdf.name + ".pages.json")):
+        if f.exists():
+            shutil.copy2(f, old / f"{pdf.stem}.{stamp}{f.name[len(pdf.stem):]}")
 
 
 def write_page_times(pdf: Path, groups: list[list[int]], secs: list, begin: int):
@@ -2761,7 +2801,7 @@ def main():
         x.add_argument("--course", type=int, help="智雲課堂 course_id（classroom search 查）")
         x.add_argument("--sub", type=int, nargs="*", help="只抓這些 sub_id")
         x.add_argument("--days", type=int, help="不給 --course 時：最近 N 天的課（預設 1 = 今天；含 classroom add 追蹤的課）")
-        x.add_argument("--force", action="store_true", help="已存在也重抓")
+        x.add_argument("--force", action="store_true", help="已存在也重抓（ppt：還沒下課也抓）")
         if name == "ppt":
             x.add_argument("--keep-images", action="store_true")
             x.add_argument("--dedup", action="store_true",

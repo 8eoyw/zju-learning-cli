@@ -147,6 +147,56 @@ class Offline(unittest.TestCase):
             self.assertEqual(len(first["times"]), 2)
             self.assertEqual(side["frames_total"], 6)
 
+    def test_ppt_waits_for_class_end_and_refetches(self):
+        """上課中不抓；截圖變多才重抓且舊版留在 <root>/.old/；變少（智雲刪舊資料）不動；--force 一律抓。"""
+        import argparse
+        import os
+        import time
+        from unittest import mock
+        from PIL import Image
+
+        now = int(time.time())
+        frames = 0
+        z = mock.Mock()
+        z.ppt_items.side_effect = lambda c, s: [(f"https://x/{i}.jpg", i) for i in range(frames)]
+
+        with tempfile.TemporaryDirectory() as d, mock.patch.object(zju, "log") as log:
+            root = Path(d)
+            Image.new("RGB", (40, 30), (9, 9, 9)).save(root / "i.jpg")
+            z.get.return_value = mock.Mock(ok=True, content=(root / "i.jpg").read_bytes())
+            pdf = root / "課" / "智雲PPT" / "第1节.pdf"
+
+            def run(n, over, force=False):
+                nonlocal frames
+                frames = n
+                log.reset_mock()
+                a = argparse.Namespace(force=force, dedup=False, keep_images=False)
+                zju.ppt_one(z, a, root, {"course_id": 1, "sub_id": 2, "course_name": "課", "sub_name": "第1节",
+                                         "begin": now - 9000, "over": over})
+                return " ".join(str(c.args[0]) for c in log.call_args_list)
+
+            self.assertIn("[未下課]", run(2, now + 600))
+            self.assertFalse(pdf.exists())
+            run(2, now + 600, force=True)
+            self.assertEqual(zju.ppt_frames(pdf), 2)
+            self.assertIn("[補抓]", run(5, now - 600))
+            self.assertEqual(zju.ppt_frames(pdf), 5)
+            old = sorted((root / ".old" / "課" / "智雲PPT").iterdir())
+            self.assertEqual([p.suffix for p in old], [".pdf", ".json"])
+            self.assertEqual(json.loads(old[1].read_text())["frames_total"], 2)
+            for n in (5, 3):
+                self.assertIn("[略過]", run(n, now - 600))
+                self.assertEqual(zju.ppt_frames(pdf), 5)
+            self.assertIn("[無PPT]", run(0, now - 600, force=True))
+            self.assertTrue(pdf.exists())
+
+            pdf.with_name(pdf.name + ".pages.json").unlink()  # 舊版抓的，沒記張數
+            self.assertIn("[略過]", run(5, now - 600))
+            os.utime(pdf, (now - 1200, now - 1200))  # 下課前寫的
+            self.assertIn("[補抓]", run(5, now - 600))
+        self.assertTrue(zju.class_over({"over": 0}, now))
+        self.assertFalse(zju.class_over({"over": (now + 60) * 1000}, now))
+
     def test_srt(self):
         out = zju.render_transcript([{"BeginSec": 61.5, "EndSec": 63, "Text": "你好"}], "srt", "t")
         self.assertEqual(out, "1\n00:01:01,500 --> 00:01:03,000\n你好\n\n")
